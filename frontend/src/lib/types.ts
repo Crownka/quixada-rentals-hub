@@ -38,6 +38,7 @@ export interface ListingRecord {
 }
 
 export interface ListingQueryFilter {
+  q?: string;
   neighborhood?: string;
   maxPrice?: number;
   status?: string;
@@ -46,6 +47,11 @@ export interface ListingQueryFilter {
 export interface IngestTextRequest {
   text?: string;
   messages?: string[];
+  sourceName?: string;
+}
+
+export interface IngestWhatsAppExportRequest {
+  text?: string;
   sourceName?: string;
 }
 
@@ -65,12 +71,13 @@ export interface IngestionItemOutcome {
 export interface IngestionBatchResponse {
   batchId: string;
   sourceType: string;
-  status: "pending" | "processing" | "completed" | "failed" | string;
+  status: "pending" | "processing" | "completed" | "failed" | "ignored" | string;
   totalItems: number;
   processedItems: number;
   createdItems: number;
   duplicateItems: number;
   failedItems: number;
+  ignoredItems: number;
   errorSummary: string | null;
   items: IngestionItemOutcome[];
 }

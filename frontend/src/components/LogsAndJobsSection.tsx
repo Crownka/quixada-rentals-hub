@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ApiError,
+  FEED_XML_URL,
   getJobRuns,
   getLogs,
   triggerExpireListings,
@@ -16,8 +17,10 @@ import type { IngestionLogRecord, JobRunRecord } from "@/lib/types";
 import { StatusBanner } from "./StatusBanner";
 
 interface LogsAndJobsSectionProps {
+  adminKey: string;
   initialBatchId?: string;
   onClearBatchFilter: () => void;
+  onUnauthorized: (reason?: string) => void;
 }
 
 function logLevelBadge(level: string): string {
@@ -47,8 +50,10 @@ function jobStatusBadge(status: string): string {
 }
 
 export function LogsAndJobsSection({
+  adminKey,
   initialBatchId,
   onClearBatchFilter,
+  onUnauthorized,
 }: LogsAndJobsSectionProps) {
   const [levelFilter, setLevelFilter] = useState("");
   const [logsRefreshTick, setLogsRefreshTick] = useState(0);
@@ -83,11 +88,14 @@ export function LogsAndJobsSection({
   useEffect(() => {
     let cancelled = false;
 
-    getLogs({
-      level: levelFilter || undefined,
-      batchId: batchIdFilter || undefined,
-      limit: 50,
-    })
+    getLogs(
+      {
+        level: levelFilter || undefined,
+        batchId: batchIdFilter || undefined,
+        limit: 50,
+      },
+      adminKey
+    )
       .then((data) => {
         if (!cancelled) {
           setLogs(data.items ?? []);
@@ -95,14 +103,19 @@ export function LogsAndJobsSection({
         }
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
-          setLogsError(
-            err instanceof ApiError
-              ? err.message
-              : "Erro inesperado ao carregar logs de ingestão."
-          );
-          setLogs([]);
+        if (cancelled) {
+          return;
         }
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorized(err.message);
+          return;
+        }
+        setLogsError(
+          err instanceof ApiError
+            ? err.message
+            : "Erro inesperado ao carregar logs de ingestão."
+        );
+        setLogs([]);
       })
       .finally(() => {
         if (!cancelled) {
@@ -113,12 +126,12 @@ export function LogsAndJobsSection({
     return () => {
       cancelled = true;
     };
-  }, [levelFilter, batchIdFilter, logsRefreshTick]);
+  }, [adminKey, levelFilter, batchIdFilter, logsRefreshTick, onUnauthorized]);
 
   useEffect(() => {
     let cancelled = false;
 
-    getJobRuns({ limit: 20 })
+    getJobRuns({ limit: 20 }, adminKey)
       .then((data) => {
         if (!cancelled) {
           setJobRuns(data.items ?? []);
@@ -126,14 +139,19 @@ export function LogsAndJobsSection({
         }
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
-          setJobsError(
-            err instanceof ApiError
-              ? err.message
-              : "Erro inesperado ao carregar histórico de jobs."
-          );
-          setJobRuns([]);
+        if (cancelled) {
+          return;
         }
+        if (err instanceof ApiError && err.status === 401) {
+          onUnauthorized(err.message);
+          return;
+        }
+        setJobsError(
+          err instanceof ApiError
+            ? err.message
+            : "Erro inesperado ao carregar histórico de jobs."
+        );
+        setJobRuns([]);
       })
       .finally(() => {
         if (!cancelled) {
@@ -144,7 +162,7 @@ export function LogsAndJobsSection({
     return () => {
       cancelled = true;
     };
-  }, [jobsRefreshTick]);
+  }, [adminKey, jobsRefreshTick, onUnauthorized]);
 
   async function handleRunExpiration() {
     setTriggeringJob(true);
@@ -152,10 +170,14 @@ export function LogsAndJobsSection({
     setLastJobRunFeedback(null);
 
     try {
-      const run = await triggerExpireListings();
+      const run = await triggerExpireListings(adminKey);
       setLastJobRunFeedback(run);
       reloadJobRuns();
     } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized(err.message);
+        return;
+      }
       setJobsError(
         err instanceof ApiError
           ? err.message
@@ -168,15 +190,37 @@ export function LogsAndJobsSection({
 
   return (
     <section className="space-y-8">
+      {/* Integrações / Feed XML */}
+      <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-base font-bold text-slate-900">
+            Exportação &amp; Feed XML
+          </h2>
+          <p className="text-sm text-slate-600">
+            Acesse o feed XML público atualizado apenas com os anúncios ativos.
+          </p>
+        </div>
+
+        <a
+          href={FEED_XML_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-emerald-600 bg-emerald-50 px-4 py-2 text-sm font-semibold text-emerald-800 transition hover:bg-emerald-100"
+        >
+          Abrir Feed XML
+          <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+
       {/* Seção Job de Expiração */}
       <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h2 className="text-lg font-bold text-slate-900">
-              Job de Expiração de Anúncios (<code className="text-sm font-mono text-emerald-700">expire_listings</code>)
+              Expiração de Anúncios
             </h2>
             <p className="text-sm text-slate-600">
-              Marca automaticamente como <code className="rounded bg-slate-100 px-1 text-xs">expired</code> os anúncios ativos cuja data <code className="rounded bg-slate-100 px-1 text-xs">expires_at</code> já venceu.
+              Marca automaticamente como expirados os anúncios ativos cuja data de validade já venceu.
             </p>
           </div>
 
@@ -238,7 +282,8 @@ export function LogsAndJobsSection({
           </div>
         ) : !jobsError && jobRuns.length === 0 ? (
           <p className="rounded-xl border border-dashed border-slate-200 py-6 text-center text-sm text-slate-500">
-            Nenhuma execução registrada ainda em <code className="text-xs">job_runs</code>. Clique em &ldquo;Executar expiração agora&rdquo; para testar.
+            Nenhuma execução registrada ainda. Clique em &ldquo;Executar
+            expiração agora&rdquo; para testar.
           </p>
         ) : !jobsError ? (
           <div className="overflow-x-auto">
@@ -304,7 +349,7 @@ export function LogsAndJobsSection({
               Logs Recentes de Ingestão
             </h2>
             <p className="text-sm text-slate-600">
-              Acompanhe importações bem-sucedidas, duplicatas ignoradas e motivos de falha.
+              Acompanhe importações bem-sucedidas, duplicatas, resumos de mensagens ignoradas e motivos de falha.
             </p>
           </div>
 

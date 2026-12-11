@@ -130,7 +130,7 @@ Todas as rotas abaixo exigem o cabeçalho `X-Admin-Key` correspondente ao valor 
 
 - **.NET 10 SDK**
 - **Node.js 20+** e **npm**
-- Uma instância PostgreSQL no **[Neon](https://neon.tech/)** (o projeto não utiliza Docker nem PostgreSQL local)
+- Uma instância PostgreSQL com SSL habilitado (testado com **[Neon](https://neon.tech/)**)
 
 ### 1. Preparar o banco de dados (Neon)
 
@@ -206,18 +206,3 @@ npm run build
 ```
 
 ---
-
-## Capturas de Tela
-
-> Espaço reservado para capturas de tela da aplicação em execução.
-
-<!--
-### Portal Público (`/`)
-![Portal Público - Busca de Aluguéis em Quixadá](docs/screenshots/portal-publico.png)
-
-### Painel Administrativo (`/admin`) — Ingestão de Exportação do WhatsApp
-![Painel Administrativo - Ingestão](docs/screenshots/admin-ingestao.png)
-
-### Painel Administrativo (`/admin`) — Logs e Expiração de Anúncios
-![Painel Administrativo - Logs e Jobs](docs/screenshots/admin-logs-jobs.png)
--->

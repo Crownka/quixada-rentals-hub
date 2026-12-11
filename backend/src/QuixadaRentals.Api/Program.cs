@@ -1,9 +1,11 @@
 using Dapper;
+using Microsoft.Extensions.Options;
 using QuixadaRentals.Api.Database;
 using QuixadaRentals.Api.Endpoints;
 using QuixadaRentals.Api.Jobs;
 using QuixadaRentals.Api.Parsing;
 using QuixadaRentals.Api.Repositories;
+using QuixadaRentals.Api.Security;
 using QuixadaRentals.Api.Services;
 using QuixadaRentals.Api.Xml;
 
@@ -25,17 +27,24 @@ builder.Services.AddCors(options =>
     options.AddPolicy("FrontendCors", policy =>
     {
         policy.WithOrigins(allowedOrigins)
-            .AllowAnyHeader()
+            .WithHeaders("Content-Type", "Accept", AdminKeyValidator.HeaderName)
             .AllowAnyMethod();
     });
 });
 
 builder.Services.Configure<ExpirationJobOptions>(
     builder.Configuration.GetSection(ExpirationJobOptions.SectionName));
+builder.Services.Configure<AdminAuthOptions>(
+    builder.Configuration.GetSection(AdminAuthOptions.SectionName));
+builder.Services.Configure<IngestionSettings>(
+    builder.Configuration.GetSection(IngestionSettings.SectionName));
 
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<IDbConnectionFactory, NpgsqlConnectionFactory>();
+builder.Services.AddSingleton<AdminKeyValidator>();
 builder.Services.AddSingleton<ListingMessageParser>();
+builder.Services.AddSingleton<WhatsAppExportParser>();
+builder.Services.AddSingleton<WhatsAppWebhookParser>();
 builder.Services.AddSingleton<XmlListingParser>();
 builder.Services.AddSingleton<XmlFeedGenerator>();
 builder.Services.AddScoped<IIngestionRepository, DapperIngestionRepository>();
@@ -48,11 +57,18 @@ var app = builder.Build();
 
 app.UseCors("FrontendCors");
 
+// Rotas públicas.
 app.MapHealthEndpoints();
-app.MapIngestionEndpoints();
 app.MapListingsEndpoints();
-app.MapLogsEndpoints();
-app.MapJobsEndpoints();
+
+// Rotas administrativas: exigem o header X-Admin-Key (503 se a chave não estiver configurada).
+var adminRoutes = app.MapGroup(string.Empty)
+    .AddEndpointFilter<AdminKeyEndpointFilter>();
+
+adminRoutes.MapIngestionEndpoints();
+adminRoutes.MapLogsEndpoints();
+adminRoutes.MapJobsEndpoints();
+adminRoutes.MapWebhookEndpoints();
 
 app.Run();
 

@@ -49,7 +49,7 @@ public sealed partial class ListingMessageParser
         ["seis"] = 6
     };
 
-    public MessageParseResult Parse(string? rawMessage)
+    public MessageParseResult Parse(string? rawMessage, string? senderPhone = null)
     {
         if (string.IsNullOrWhiteSpace(rawMessage))
         {
@@ -63,23 +63,36 @@ public sealed partial class ListingMessageParser
         var trimmed = rawMessage.Trim();
         var normalized = ContentHashGenerator.RemoveDiacriticsAndLower(trimmed);
 
-        var phone = ExtractPhone(trimmed);
+        var bodyPhone = ExtractPhone(trimmed);
         var sanitizedForPrice = MaskNonPriceTokens(normalized);
         var price = ExtractMonthlyPrice(sanitizedForPrice);
         var neighborhood = ExtractNeighborhood(normalized);
         var propertyType = ExtractPropertyType(normalized);
         var bedrooms = ExtractBedrooms(normalized);
-        var contentHash = ContentHashGenerator.ComputeForText(trimmed);
 
-        var missingFields = new List<string>();
-        if (!price.HasValue)
+        // Filtro de intenção: ignora pedidos de imóvel, vendas e conversas casuais.
+        // Usa apenas o telefone do corpo da mensagem (não o do remetente), para que
+        // toda mensagem de um remetente com telefone conhecido não vire "oferta".
+        var intent = ClassifyIntent(normalized, propertyType, price, bodyPhone, out var ignoreReason);
+        if (intent != MessageIntent.Offer)
         {
-            missingFields.Add("preço mensal");
+            return new MessageParseResult
+            {
+                IsValid = false,
+                Intent = intent,
+                IgnoreReason = ignoreReason
+            };
         }
 
+        // Telefone do corpo tem prioridade; o telefone do remetente é apenas fallback.
+        var phone = bodyPhone ?? NormalizePhoneNumber(senderPhone);
+        var contentHash = ContentHashGenerator.ComputeForText(trimmed);
+
+        // Preço mensal é opcional em ofertas claras ("valor no privado" => A combinar).
+        var missingFields = new List<string>();
         if (string.IsNullOrWhiteSpace(phone))
         {
-            missingFields.Add("telefone de contato");
+            missingFields.Add("telefone de contato (não consta na mensagem nem foi informado pelo remetente)");
         }
 
         var listing = new ParsedListingData
@@ -370,6 +383,73 @@ public sealed partial class ListingMessageParser
 
         return string.Join(" ", parts);
     }
+
+    private static MessageIntent ClassifyIntent(
+        string normalizedText,
+        string? propertyType,
+        decimal? price,
+        string? bodyPhone,
+        out string? ignoreReason)
+    {
+        ignoreReason = null;
+
+        // Verbo explícito de oferta ("alugo", "aluga-se") prevalece sobre qualquer outro sinal.
+        if (StrongOfferVerbRegex().IsMatch(normalizedText))
+        {
+            return MessageIntent.Offer;
+        }
+
+        if (SeekingRegex().IsMatch(normalizedText) && !TenantSeekingRegex().IsMatch(normalizedText))
+        {
+            ignoreReason = "Mensagem de procura de imóvel (não é uma oferta de aluguel).";
+            return MessageIntent.Seeking;
+        }
+
+        if (SaleRegex().IsMatch(normalizedText))
+        {
+            ignoreReason = "Anúncio de venda, não de aluguel.";
+            return MessageIntent.Unknown;
+        }
+
+        // Sem verbo explícito: exige tipo de imóvel + algum sinal de anúncio
+        // (expressão típica de oferta, preço ou telefone escrito no corpo).
+        if (propertyType is not null
+            && (WeakOfferRegex().IsMatch(normalizedText) || price.HasValue || bodyPhone is not null))
+        {
+            return MessageIntent.Offer;
+        }
+
+        ignoreReason = "Mensagem sem indícios de oferta de aluguel (conversa casual ou assunto diverso).";
+        return MessageIntent.Unknown;
+    }
+
+    [GeneratedRegex(@"\b(?:alugo|aluga-se|aluga se|alugam-se|alugamos|alugase)\b", RegexOptions.CultureInvariant)]
+    private static partial Regex StrongOfferVerbRegex();
+
+    [GeneratedRegex(
+        @"\b(?:procuro|procurando|procuramos|busco|buscando|buscamos|preciso|precisando|precisamos|necessito)\b"
+        + @"|\bquer(?:o|emos)\s+(?:alugar|uma?|morar|casa|kitnet|apartamento|apto|quarto|vaga)\b"
+        + @"|\bgostaria\s+de\s+(?:alugar|encontrar|achar|saber)\b"
+        + @"|\balguem\s+(?:sabe|tem|conhece|indica|aluga|possui|dispoe)\b"
+        + @"|\bquem\s+(?:tem|sabe|aluga|conhece|indica|possui)\b"
+        + @"|\btem\s+(?:alguem|alguma?|algum)\b"
+        + @"|\bsabem?\s+de\s+(?:alguma?|algum|alguem)\b"
+        + @"|\bestou\s+(?:a\s+procura|em\s+busca|atras|querendo|interessad[oa])\b"
+        + @"|\bem\s+busca\s+de\b"
+        + @"|\bindicacao\s+de\b|\bindiquem\b|\bme\s+indica(?:m)?\b",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex SeekingRegex();
+
+    [GeneratedRegex(@"\b(?:inquilinos?|locatarios?|moradores?|moradoras?)\b", RegexOptions.CultureInvariant)]
+    private static partial Regex TenantSeekingRegex();
+
+    [GeneratedRegex(@"\b(?:vendo|vende-se|vende se|a\s+venda|a\s+vender|vendemos)\b", RegexOptions.CultureInvariant)]
+    private static partial Regex SaleRegex();
+
+    [GeneratedRegex(
+        @"\b(?:para\s+alugar|pra\s+alugar|disponivel|disponiveis|interessados?|tratar|chamar\s+no|aluguel|locacao|vaga\s+em\s+republica|vago)\b",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex WeakOfferRegex();
 
     [GeneratedRegex(@"(?m)^\s*---+\s*$")]
     private static partial Regex ExplicitSeparatorRegex();

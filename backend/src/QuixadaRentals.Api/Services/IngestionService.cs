@@ -10,6 +10,7 @@ public sealed class IngestionService
 {
     public const int DefaultExpirationDays = 30;
     private const int MaxSnippetLength = 300;
+    private const int MaxContactNameLength = 120;
 
     private readonly IIngestionRepository _repository;
     private readonly ListingMessageParser _messageParser;
@@ -33,34 +34,103 @@ public sealed class IngestionService
         _timeProvider = timeProvider;
     }
 
-    public async Task<IngestionBatchResponse> IngestTextAsync(
+    public Task<IngestionBatchResponse> IngestTextAsync(
         IReadOnlyList<string> messages,
         string? sourceName,
         CancellationToken cancellationToken = default)
     {
-        var nonEmptyMessages = messages
+        var incoming = messages
             .Where(m => !string.IsNullOrWhiteSpace(m))
-            .Select(m => m.Trim())
+            .Select(m => new IncomingMessage { Text = m.Trim() })
             .ToList();
 
-        var startedAtUtc = _timeProvider.GetUtcNow().UtcDateTime;
+        return IngestMessagesAsync(incoming, sourceName, options: null, cancellationToken);
+    }
+
+    /// <summary>
+    /// Pipeline comum de mensagens de WhatsApp (texto colado, .txt exportado e webhook):
+    /// filtra intenção, deduplica, persiste ofertas válidas e registra logs.
+    /// Mensagens ignoradas (procura, conversa casual, antigas) NÃO geram log individual;
+    /// apenas contadores e um único log de resumo ao final do lote.
+    /// </summary>
+    public async Task<IngestionBatchResponse> IngestMessagesAsync(
+        IReadOnlyList<IncomingMessage> messages,
+        string? sourceName,
+        MessageIngestionOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        options ??= new MessageIngestionOptions();
+
+        var items = messages.Where(m => !string.IsNullOrWhiteSpace(m.Text)).ToList();
+        var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
+        var ignored = new IgnoredCounts { MaxAgeDays = options.MaxMessageAgeDays };
+        var pending = new List<PendingItem>();
+
+        for (var i = 0; i < items.Count; i++)
+        {
+            var message = items[i];
+
+            if (options.MaxMessageAgeDays is int maxAgeDays
+                && message.SentAtUtc is DateTime sentAtUtc
+                && sentAtUtc < nowUtc.AddDays(-maxAgeDays))
+            {
+                ignored.TooOld++;
+                continue;
+            }
+
+            var parseResult = _messageParser.Parse(message.Text, message.SenderPhone);
+
+            if (parseResult.IsIgnored)
+            {
+                if (parseResult.Intent == MessageIntent.Seeking)
+                {
+                    ignored.Seeking++;
+                }
+                else
+                {
+                    ignored.Unknown++;
+                }
+
+                continue;
+            }
+
+            pending.Add(new PendingItem(
+                Index: i,
+                Parse: parseResult,
+                RawInput: message.Text.Trim(),
+                ExternalId: string.IsNullOrWhiteSpace(message.ExternalId) ? null : message.ExternalId.Trim(),
+                ContactName: ResolveContactName(message),
+                PublishedAtUtc: EnsureUtc(message.SentAtUtc)));
+        }
+
+        if (!options.PersistWhenAllIgnored && pending.Count == 0)
+        {
+            return new IngestionBatchResponse
+            {
+                BatchId = Guid.Empty,
+                SourceType = "whatsapp",
+                Status = "ignored",
+                TotalItems = items.Count,
+                ProcessedItems = ignored.Total,
+                IgnoredItems = ignored.Total
+            };
+        }
+
         var batchId = await _repository.CreateBatchAsync(
             sourceType: "whatsapp",
-            sourceName: string.IsNullOrWhiteSpace(sourceName) ? "whatsapp-text" : sourceName.Trim(),
-            totalItems: nonEmptyMessages.Count,
-            startedAtUtc: startedAtUtc,
+            sourceName: string.IsNullOrWhiteSpace(sourceName) ? options.DefaultSourceName : sourceName.Trim(),
+            totalItems: items.Count,
+            startedAtUtc: nowUtc,
             cancellationToken: cancellationToken);
 
-        var parsedItems = nonEmptyMessages
-            .Select(message => _messageParser.Parse(message))
-            .ToList();
-
-        return await ProcessParsedItemsAsync(
-            batchId: batchId,
-            sourceType: "whatsapp",
-            parsedItems: parsedItems,
-            rawInputs: nonEmptyMessages,
-            cancellationToken: cancellationToken);
+        return await ProcessPendingAsync(
+            batchId,
+            "whatsapp",
+            pending,
+            items.Count,
+            ignored,
+            cancellationToken);
     }
 
     public async Task<IngestionBatchResponse> IngestXmlAsync(
@@ -122,38 +192,45 @@ public sealed class IngestionService
             };
         }
 
-        var rawItems = parseResult.Items
-            .Select(item => item.Listing?.RawPayload ?? string.Empty)
+        var pending = parseResult.Items
+            .Select((item, index) => new PendingItem(
+                Index: index,
+                Parse: item,
+                RawInput: item.Listing?.RawPayload ?? string.Empty,
+                ExternalId: null,
+                ContactName: null,
+                PublishedAtUtc: null))
             .ToList();
 
-        return await ProcessParsedItemsAsync(
-            batchId: batchId,
-            sourceType: "xml",
-            parsedItems: parseResult.Items,
-            rawInputs: rawItems,
-            cancellationToken: cancellationToken);
+        return await ProcessPendingAsync(
+            batchId,
+            "xml",
+            pending,
+            parseResult.Items.Count,
+            new IgnoredCounts(),
+            cancellationToken);
     }
 
-    private async Task<IngestionBatchResponse> ProcessParsedItemsAsync(
+    private async Task<IngestionBatchResponse> ProcessPendingAsync(
         Guid batchId,
         string sourceType,
-        IReadOnlyList<MessageParseResult> parsedItems,
-        IReadOnlyList<string> rawInputs,
+        IReadOnlyList<PendingItem> pending,
+        int totalItems,
+        IgnoredCounts ignored,
         CancellationToken cancellationToken)
     {
         var seenHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var seenExternalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        var outcomes = new List<IngestionItemOutcome>(parsedItems.Count);
+        var outcomes = new List<IngestionItemOutcome>(pending.Count);
         var createdItems = 0;
         var duplicateItems = 0;
         var failedItems = 0;
 
-        for (var i = 0; i < parsedItems.Count; i++)
+        foreach (var item in pending)
         {
-            var parseResult = parsedItems[i];
-            var rawInput = i < rawInputs.Count ? rawInputs[i] : string.Empty;
-            var snippet = TruncateSnippet(rawInput);
+            var parseResult = item.Parse;
+            var snippet = TruncateSnippet(item.RawInput);
 
             if (!parseResult.IsValid || parseResult.Listing is null)
             {
@@ -163,7 +240,7 @@ public sealed class IngestionService
 
                 var errorDetails = JsonSerializer.Serialize(new
                 {
-                    itemIndex = i,
+                    itemIndex = item.Index,
                     sourceType,
                     errors = parseResult.Errors
                 });
@@ -179,7 +256,7 @@ public sealed class IngestionService
 
                 outcomes.Add(new IngestionItemOutcome
                 {
-                    Index = i,
+                    Index = item.Index,
                     Status = "failed",
                     ContentHash = parseResult.Listing?.ContentHash,
                     Message = failureMessage
@@ -189,26 +266,28 @@ public sealed class IngestionService
             }
 
             var parsed = parseResult.Listing;
+            var externalId = item.ExternalId ?? parsed.ExternalId;
+
             var isDuplicateByHash = !seenHashes.Add(parsed.ContentHash)
                 || await _repository.ExistsByContentHashAsync(parsed.ContentHash, cancellationToken);
 
-            var isDuplicateByExternalId = !string.IsNullOrWhiteSpace(parsed.ExternalId)
-                && (!seenExternalIds.Add(parsed.ExternalId)
-                    || await _repository.ExistsByExternalIdAsync(sourceType, parsed.ExternalId, cancellationToken));
+            var isDuplicateByExternalId = !string.IsNullOrWhiteSpace(externalId)
+                && (!seenExternalIds.Add(externalId)
+                    || await _repository.ExistsByExternalIdAsync(sourceType, externalId, cancellationToken));
 
             if (isDuplicateByHash || isDuplicateByExternalId)
             {
                 duplicateItems++;
                 var duplicateReason = isDuplicateByExternalId && !isDuplicateByHash
-                    ? $"Anúncio duplicado ignorado (external_id já cadastrado: '{parsed.ExternalId}')."
+                    ? $"Anúncio duplicado ignorado (external_id já cadastrado: '{externalId}')."
                     : "Anúncio duplicado ignorado (content_hash já existente).";
 
                 var dupDetails = JsonSerializer.Serialize(new
                 {
-                    itemIndex = i,
+                    itemIndex = item.Index,
                     sourceType,
                     contentHash = parsed.ContentHash,
-                    externalId = parsed.ExternalId
+                    externalId
                 });
 
                 await _repository.InsertLogAsync(
@@ -222,7 +301,7 @@ public sealed class IngestionService
 
                 outcomes.Add(new IngestionItemOutcome
                 {
-                    Index = i,
+                    Index = item.Index,
                     Status = "duplicate",
                     ContentHash = parsed.ContentHash,
                     Message = duplicateReason
@@ -234,7 +313,7 @@ public sealed class IngestionService
             var nowUtc = _timeProvider.GetUtcNow().UtcDateTime;
             var listingRecord = new ListingRecord
             {
-                ExternalId = parsed.ExternalId,
+                ExternalId = externalId,
                 SourceType = sourceType,
                 BatchId = batchId,
                 Title = parsed.Title,
@@ -249,12 +328,12 @@ public sealed class IngestionService
                 ParkingSpaces = parsed.ParkingSpaces,
                 AreaSqm = parsed.AreaSqm,
                 Furnished = parsed.Furnished,
-                ContactName = parsed.ContactName,
+                ContactName = parsed.ContactName ?? item.ContactName,
                 ContactPhone = parsed.ContactPhone,
                 Status = "active",
                 RawPayload = parsed.RawPayload,
                 ContentHash = parsed.ContentHash,
-                PublishedAt = nowUtc,
+                PublishedAt = item.PublishedAtUtc ?? nowUtc,
                 ExpiresAt = nowUtc.AddDays(DefaultExpirationDays),
                 CreatedAt = nowUtc,
                 UpdatedAt = nowUtc
@@ -265,7 +344,7 @@ public sealed class IngestionService
 
             var successDetails = JsonSerializer.Serialize(new
             {
-                itemIndex = i,
+                itemIndex = item.Index,
                 sourceType,
                 neighborhood = listingRecord.Neighborhood,
                 priceMonthly = listingRecord.PriceMonthly,
@@ -283,7 +362,7 @@ public sealed class IngestionService
 
             outcomes.Add(new IngestionItemOutcome
             {
-                Index = i,
+                Index = item.Index,
                 Status = "created",
                 ListingId = insertedId,
                 ContentHash = parsed.ContentHash,
@@ -291,7 +370,12 @@ public sealed class IngestionService
             });
         }
 
-        var processedItems = createdItems + duplicateItems + failedItems;
+        if (ignored.Total > 0)
+        {
+            await InsertIgnoredSummaryLogAsync(batchId, sourceType, ignored, cancellationToken);
+        }
+
+        var processedItems = createdItems + duplicateItems + failedItems + ignored.Total;
         var errorSummary = failedItems > 0
             ? $"{failedItems} item(ns) falharam na validação durante a ingestão."
             : null;
@@ -299,7 +383,7 @@ public sealed class IngestionService
         await _repository.CompleteBatchAsync(
             batchId: batchId,
             status: "completed",
-            totalItems: parsedItems.Count,
+            totalItems: totalItems,
             processedItems: processedItems,
             createdItems: createdItems,
             updatedItems: 0,
@@ -313,13 +397,88 @@ public sealed class IngestionService
             BatchId = batchId,
             SourceType = sourceType,
             Status = "completed",
-            TotalItems = parsedItems.Count,
+            TotalItems = totalItems,
             ProcessedItems = processedItems,
             CreatedItems = createdItems,
             DuplicateItems = duplicateItems,
             FailedItems = failedItems,
+            IgnoredItems = ignored.Total,
             ErrorSummary = errorSummary,
             Items = outcomes
+        };
+    }
+
+    private async Task InsertIgnoredSummaryLogAsync(
+        Guid batchId,
+        string sourceType,
+        IgnoredCounts ignored,
+        CancellationToken cancellationToken)
+    {
+        var parts = new List<string>();
+
+        if (ignored.Seeking > 0)
+        {
+            parts.Add($"{ignored.Seeking} de procura de imóvel");
+        }
+
+        if (ignored.Unknown > 0)
+        {
+            parts.Add($"{ignored.Unknown} sem indício de oferta de aluguel");
+        }
+
+        if (ignored.TooOld > 0)
+        {
+            parts.Add(ignored.MaxAgeDays.HasValue
+                ? $"{ignored.TooOld} com mais de {ignored.MaxAgeDays} dias"
+                : $"{ignored.TooOld} antigas");
+        }
+
+        var message =
+            $"{ignored.Total} mensagem(ns) ignorada(s) por não serem ofertas de aluguel: {string.Join(", ", parts)}.";
+
+        var details = JsonSerializer.Serialize(new
+        {
+            sourceType,
+            ignoredTotal = ignored.Total,
+            seeking = ignored.Seeking,
+            unknown = ignored.Unknown,
+            tooOld = ignored.TooOld,
+            maxAgeDays = ignored.MaxAgeDays
+        });
+
+        await _repository.InsertLogAsync(
+            batchId: batchId,
+            listingId: null,
+            level: "info",
+            message: message,
+            rawSnippet: null,
+            detailsJson: details,
+            cancellationToken: cancellationToken);
+    }
+
+    private static string? ResolveContactName(IncomingMessage message)
+    {
+        var name = message.SenderName?.Trim();
+        if (string.IsNullOrEmpty(name) || !name.Any(char.IsLetter))
+        {
+            return null;
+        }
+
+        return name.Length <= MaxContactNameLength ? name : name[..MaxContactNameLength];
+    }
+
+    private static DateTime? EnsureUtc(DateTime? value)
+    {
+        if (!value.HasValue)
+        {
+            return null;
+        }
+
+        return value.Value.Kind switch
+        {
+            DateTimeKind.Utc => value.Value,
+            DateTimeKind.Local => value.Value.ToUniversalTime(),
+            _ => DateTime.SpecifyKind(value.Value, DateTimeKind.Utc)
         };
     }
 
@@ -335,4 +494,12 @@ public sealed class IngestionService
             ? trimmed
             : trimmed[..MaxSnippetLength] + "...";
     }
+
+    private sealed record PendingItem(
+        int Index,
+        MessageParseResult Parse,
+        string RawInput,
+        string? ExternalId,
+        string? ContactName,
+        DateTime? PublishedAtUtc);
 }

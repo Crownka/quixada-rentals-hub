@@ -47,6 +47,8 @@ public sealed class IngestionBatchResponse
 
     public int FailedItems { get; set; }
 
+    public int IgnoredItems { get; set; }
+
     public string? ErrorSummary { get; set; }
 
     public List<IngestionItemOutcome> Items { get; set; } = [];
@@ -57,6 +59,8 @@ public sealed class ListingQueryFilter
     public string? Neighborhood { get; set; }
 
     public decimal? MaxPrice { get; set; }
+
+    public string? Query { get; set; }
 
     public string? Status { get; set; }
 }

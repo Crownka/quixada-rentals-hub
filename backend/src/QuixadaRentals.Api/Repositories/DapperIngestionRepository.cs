@@ -339,6 +339,18 @@ public sealed class DapperIngestionRepository : IIngestionRepository
             parameters.Add("Status", filter.Status.Trim().ToLowerInvariant());
         }
 
+        var searchTerms = ListingSearchSqlBuilder.Tokenize(filter.Query);
+        if (searchTerms.Count > 0)
+        {
+            var searchClause = ListingSearchSqlBuilder.Build(searchTerms);
+            sql.AppendLine($" AND {searchClause.Sql}");
+
+            foreach (var (name, value) in searchClause.Parameters)
+            {
+                parameters.Add(name, value);
+            }
+        }
+
         sql.AppendLine(" ORDER BY created_at DESC;");
 
         await using var connection = await _connectionFactory.OpenConnectionAsync(cancellationToken);

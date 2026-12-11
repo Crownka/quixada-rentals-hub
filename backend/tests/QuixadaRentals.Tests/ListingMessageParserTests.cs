@@ -60,17 +60,18 @@ public class ListingMessageParserTests
     }
 
     [Fact]
-    public void Parse_DeveRetornarErroEmPortuguesQuandoFaltarPreco()
+    public void Parse_DeveAceitarOfertaSemPrecoComoACombinar()
     {
         const string message =
             "Alugo casa no Irajá com 2 quartos, contrato por 12 meses. Contato: (88) 99911-2233";
 
         var result = _parser.Parse(message);
 
-        Assert.False(result.IsValid);
-        Assert.NotNull(result.ErrorMessage);
-        Assert.Contains("preço mensal", result.ErrorMessage);
-        Assert.DoesNotContain("telefone", result.ErrorMessage);
+        Assert.True(result.IsValid);
+        Assert.Equal(MessageIntent.Offer, result.Intent);
+        Assert.NotNull(result.Listing);
+        Assert.Null(result.Listing.PriceMonthly);
+        Assert.Equal("88999112233", result.Listing.ContactPhone);
     }
 
     [Fact]
@@ -88,16 +89,17 @@ public class ListingMessageParserTests
     }
 
     [Fact]
-    public void Parse_DeveRetornarErroEmPortuguesQuandoFaltaremPrecoETelefone()
+    public void Parse_DeveRetornarErroApenasDoTelefoneQuandoOfertaNaoTemPrecoNemTelefone()
     {
         const string message = "Alugo casa ótima perto da praça no Centro com 2 quartos.";
 
         var result = _parser.Parse(message);
 
         Assert.False(result.IsValid);
+        Assert.False(result.IsIgnored);
         Assert.NotNull(result.ErrorMessage);
-        Assert.Contains("preço mensal", result.ErrorMessage);
         Assert.Contains("telefone de contato", result.ErrorMessage);
+        Assert.DoesNotContain("preço mensal", result.ErrorMessage);
     }
 
     [Fact]

@@ -37,9 +37,30 @@ public sealed class ParsedListingData
     public string RawPayload { get; init; } = string.Empty;
 }
 
+/// <summary>
+/// Intenção identificada em uma mensagem de grupo de WhatsApp.
+/// </summary>
+public enum MessageIntent
+{
+    /// <summary>Oferta real de aluguel (ou item vindo de XML).</summary>
+    Offer,
+
+    /// <summary>Pessoa procurando imóvel (não deve virar anúncio).</summary>
+    Seeking,
+
+    /// <summary>Conversa casual, venda ou assunto sem indício de oferta de aluguel.</summary>
+    Unknown
+}
+
 public sealed class MessageParseResult
 {
     public bool IsValid { get; init; }
+
+    public MessageIntent Intent { get; init; } = MessageIntent.Offer;
+
+    public bool IsIgnored => Intent != MessageIntent.Offer;
+
+    public string? IgnoreReason { get; init; }
 
     public ParsedListingData? Listing { get; init; }
 

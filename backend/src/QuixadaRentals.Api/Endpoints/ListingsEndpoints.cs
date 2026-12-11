@@ -29,6 +29,7 @@ public static class ListingsEndpoints
         string? neighborhood,
         decimal? maxPrice,
         string? status,
+        string? q,
         IIngestionRepository repository,
         CancellationToken cancellationToken)
     {
@@ -37,6 +38,14 @@ public static class ListingsEndpoints
             return Results.BadRequest(new
             {
                 message = "O parâmetro 'maxPrice' não pode ser negativo."
+            });
+        }
+
+        if (q is not null && q.Length > ListingSearchSqlBuilder.MaxQueryLength)
+        {
+            return Results.BadRequest(new
+            {
+                message = $"O parâmetro 'q' não pode ter mais de {ListingSearchSqlBuilder.MaxQueryLength} caracteres."
             });
         }
 
@@ -54,7 +63,8 @@ public static class ListingsEndpoints
             {
                 Neighborhood = neighborhood,
                 MaxPrice = maxPrice,
-                Status = status
+                Status = status,
+                Query = q
             };
 
             var items = await repository.GetListingsAsync(filter, cancellationToken);
